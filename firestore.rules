@@ -1,0 +1,134 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Helper functions for role checks
+    function isAdmin() {
+      return request.auth != null && 
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isLecturer() {
+      return request.auth != null && 
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'lecturer';
+    }
+
+    function isStudent() {
+      return request.auth != null && 
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'student';
+    }
+
+    function isSessionOwner(sessionId) {
+      return request.auth != null &&
+             get(/databases/$(database)/documents/sessions/$(sessionId)).data.lecturerId == request.auth.uid;
+    }
+
+    // Users collection - each user can read/write their own document
+    match /users/{userId} {
+      allow read: if request.auth.uid == userId || isAdmin();
+      allow create: if request.auth.uid == userId;
+      allow update: if request.auth.uid == userId || isAdmin();
+      allow delete: if isAdmin();
+
+      // Subcollection: user sessions for tracking login history
+      match /sessions/{sessionId} {
+        allow read: if request.auth.uid == userId || isAdmin();
+        allow write: if request.auth.uid == userId || isAdmin();
+      }
+    }
+
+    // Sessions collection
+    match /sessions/{sessionId} {
+      // Lecturers can create sessions
+      allow create: if isLecturer() && 
+                      request.resource.data.lecturerId == request.auth.uid &&
+                      request.resource.data.isActive == true;
+      
+      // Anyone can read active sessions to scan QR
+      allow read: if resource.data.isActive == true;
+      
+      // Only session owner (lecturer) can update their session
+      allow update: if isSessionOwner(sessionId);
+      
+      // Only session owner can delete
+      allow delete: if isSessionOwner(sessionId);
+    }
+
+    // Attendance collection - the core of attendance recording
+    match /attendance/{attendanceId} {
+      // Students can create attendance records (with validation)
+      allow create: if isStudent() &&
+                      request.resource.data.studentId == request.auth.uid &&
+                      request.resource.data.timestamp <= now;
+      
+      // Lecturers can read attendance for their sessions
+      allow read: if isLecturer() &&
+                      exists(/databases/$(database)/documents/sessions/$(resource.data.sessionId)) &&
+                      get(/databases/$(database)/documents/sessions/$(resource.data.sessionId)).data.lecturerId == request.auth.uid;
+      
+      // Students can read their own attendance
+      allow read: if isStudent() && resource.data.studentId == request.auth.uid;
+      
+      // Admins can read all attendance
+      allow read: if isAdmin();
+      
+      // Only admins can modify existing attendance records
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Attendance logs - for analytics and auditing
+    match /attendance_logs/{logId} {
+      allow create: if isStudent() || isLecturer();
+      
+      allow read: if resource.data.studentId == request.auth.uid ||
+                     isAdmin() ||
+                     (isLecturer() && exists(/databases/$(database)/documents/sessions/$(resource.data.sessionId)) &&
+                      get(/databases/$(database)/documents/sessions/$(resource.data.sessionId)).data.lecturerId == request.auth.uid);
+      
+      allow delete: if isAdmin();
+    }
+
+    // Security audit logs - for tracking security events
+    match /security_audit_logs/{auditId} {
+      allow create: if isStudent() || isLecturer(); // Auto-logging from app
+      
+      allow read: if isAdmin() ||
+                     (resource.data.studentId == request.auth.uid && 
+                      resource.data.type == 'invalid_token'); // Students can see their own validation failures
+      
+      allow delete: if isAdmin();
+    }
+
+    // Chat rooms
+    match /chat_rooms/{roomId} {
+      allow read: if request.auth.uid in resource.data.participants;
+      allow create: if request.auth.uid in request.resource.data.participants;
+      allow update: if request.auth.uid in resource.data.participants;
+      allow delete: if isAdmin();
+
+      // Messages subcollection
+      match /messages/{messageId} {
+        allow read: if request.auth.uid in get(/databases/$(database)/documents/chat_rooms/$(roomId)).data.participants;
+        allow create: if request.auth.uid == request.resource.data.senderId &&
+                        request.auth.uid in get(/databases/$(database)/documents/chat_rooms/$(roomId)).data.participants;
+        allow update: if request.auth.uid == resource.data.senderId;
+        allow delete: if request.auth.uid == resource.data.senderId || isAdmin();
+      }
+    }
+
+    // Announcements
+    match /announcements/{announcementId} {
+      allow read: if true; // Anyone can read announcements
+      allow create: if isLecturer() && 
+                      request.resource.data.lecturerId == request.auth.uid;
+      allow update: if isLecturer() && 
+                      resource.data.lecturerId == request.auth.uid;
+      allow delete: if resource.data.lecturerId == request.auth.uid || isAdmin();
+    }
+
+    // Default deny all other collections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
